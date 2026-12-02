@@ -73,6 +73,10 @@ const SKIPPED_BLOB_PROPS = new Set([
 	'AttributesSerialize', 'MaterialColors', 'SmoothGrid', 'PhysicsGrid',
 ]);
 
+// CSG data of Unions/Intersects/Negates (a nested .rbxm with the original parts). It is NOT parsed here: it travels to the
+// game as a base64 string in node.blobs and the game (SMFXRbxm.lua) reads it only for the models that need it.
+const CSG_BLOB_PROPS = new Set(['ChildData', 'ChildData2']);
+
 function decodeXMLEntities(s) {
 	return s
 		.replace(/&lt;/g, '<')
@@ -269,6 +273,7 @@ function buildAssetTree(itemNode) {
 	const properties = {};
 	const refs = {};
 	let source = null;
+	let blobs = null;
 
 	if (propsNode) {
 		for (const p of propsNode.children) {
@@ -278,6 +283,9 @@ function buildAssetTree(itemNode) {
 			if (p.tag === 'Ref') {
 				const target = p.text.trim();
 				if (target && target !== 'null') refs[name] = target;
+			} else if (p.tag === 'BinaryString' && CSG_BLOB_PROPS.has(name)) {
+				const text = p.text.replace(/\s+/g, '');
+				if (text) (blobs = blobs || {})[name] = text;
 			} else if (p.tag === 'ProtectedString' && name === 'Source') {
 				source = p.text;
 			} else {
@@ -289,7 +297,9 @@ function buildAssetTree(itemNode) {
 
 	const children = itemNode.children.filter((c) => c.tag === 'Item').map(buildAssetTree);
 
-	return { referent, className, properties, refs, source, children };
+	const node = { referent, className, properties, refs, source, children };
+	if (blobs) node.blobs = blobs;
+	return node;
 }
 
 function extractAssetTreesFromXML(xml) {
@@ -624,10 +634,21 @@ function extractAssetTreesFromBinary(buf) {
 	const classes = {}; // classIndex -> { className, referents: number[] }
 	const nodesByReferent = new Map();
 	let prntChild = null, prntParent = null;
+	const sharedStrings = []; // SSTR chunk, as base64 (only read by the CSG blob properties)
 
 	for (const chunk of chunks) {
 		try {
-			if (chunk.name === 'INST') {
+			if (chunk.name === 'SSTR') {
+				const d = chunk.data;
+				let off = 4; // Version
+				const total = d.readUInt32LE(off); off += 4;
+				for (let i = 0; i < total; i++) {
+					off += 16; // MD5
+					const len = d.readUInt32LE(off); off += 4;
+					sharedStrings.push(d.toString('base64', off, off + len));
+					off += len;
+				}
+			} else if (chunk.name === 'INST') {
 				const d = chunk.data;
 				const classIndex = d.readUInt32LE(0);
 				const nameRes = readBinString(d, 4);
@@ -646,6 +667,30 @@ function extractAssetTreesFromBinary(buf) {
 				const classIndex = d.readUInt32LE(0);
 				const nameRes = readBinString(d, 4);
 				const propName = nameRes.value;
+				if (CSG_BLOB_PROPS.has(propName)) {
+					const blobInfo = classes[classIndex];
+					if (!blobInfo) continue;
+					const blobType = d.readUInt8(nameRes.next);
+					const blobBuf = d.slice(nameRes.next + 1);
+					const blobCount = blobInfo.referents.length;
+					const store = (i, text) => {
+						if (!text) return;
+						const target = nodesByReferent.get(blobInfo.referents[i]);
+						(target.blobs = target.blobs || {})[propName] = text;
+					};
+					if (blobType === 0x01) { // String / BinaryString
+						let off = 0;
+						for (let i = 0; i < blobCount; i++) {
+							const len = blobBuf.readUInt32LE(off);
+							store(i, len > 0 ? blobBuf.toString('base64', off + 4, off + 4 + len) : null);
+							off += 4 + len;
+						}
+					} else if (blobType === 0x1c) { // SharedString (index into SSTR)
+						const indexes = readInterleavedInt32Array(blobBuf, 0, blobCount);
+						for (let i = 0; i < blobCount; i++) store(i, sharedStrings[indexes[i]]);
+					}
+					continue;
+				}
 				if (SKIPPED_BLOB_PROPS.has(propName)) continue;
 				const typeId = d.readUInt8(nameRes.next);
 				const valuesBuf = d.slice(nameRes.next + 1);
