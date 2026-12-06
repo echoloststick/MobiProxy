@@ -310,7 +310,7 @@ async function fetchAssetMetadata(id, apiKey) {
 	return null;
 }
 
-async function downloadAssetBytes(id, apiKey) {
+async function downloadAssetBytes(id, apiKey, diag) {
 	if (apiKey) {
 		try {
 			const locRes = await fetchWithRetry(`https://apis.roblox.com/asset-delivery-api/v1/assetId/${id}`, {
@@ -331,6 +331,11 @@ async function downloadAssetBytes(id, apiKey) {
 				}
 			} else {
 				console.warn(`[SMFX Proxy] Asset delivery request failed for id ${id}: HTTP ${locRes.status}`);
+				if (diag) {
+					let detail = '';
+					try { detail = (await locRes.text()).slice(0, 160); } catch (e) { /* no body */ }
+					diag.delivery = `HTTP ${locRes.status} ${detail}`.trim();
+				}
 			}
 		} catch (e) {
 			console.warn(`[SMFX Proxy] Asset delivery request error for id ${id}: ${e.message}`);
@@ -344,15 +349,18 @@ async function downloadAssetBytes(id, apiKey) {
 		const res = await fetch(`https://assetdelivery.roblox.com/v1/asset/?id=${id}`);
 		if (res.ok) return Buffer.from(await res.arrayBuffer());
 		console.warn(`[SMFX Proxy] Legacy asset download failed for id ${id}: HTTP ${res.status}`);
+		if (diag) diag.legacy = `HTTP ${res.status}`;
 	} catch (e) {
 		console.warn(`[SMFX Proxy] Legacy asset download error for id ${id}: ${e.message}`);
 	}
 	return null;
 }
 
-async function loadAsset(id, apiKey) {
+async function loadAsset(id, apiKey, keySource) {
+	// diag tells the game whether the key arrived and what Roblox answered, so failures can be diagnosed from the Output.
+	const diag = { keyReceived: Boolean(apiKey), keySource: keySource || 'none', keyLength: apiKey ? apiKey.length : 0 };
 	const meta = apiKey ? await fetchAssetMetadata(id, apiKey) : null;
-	const buf = await downloadAssetBytes(id, apiKey);
+	const buf = await downloadAssetBytes(id, apiKey, diag);
 
 	let format = null;
 	let trees = [];
@@ -380,6 +388,7 @@ async function loadAsset(id, apiKey) {
 		hasContent,
 		format,
 		trees,
+		diag,
 	};
 }
 
@@ -406,7 +415,7 @@ async function handleAsset(request, env, ctx, url) {
 
 	let result;
 	try {
-		result = await loadAsset(id, playerKey || env.OPEN_CLOUD_API_KEY || null);
+		result = await loadAsset(id, playerKey || env.OPEN_CLOUD_API_KEY || null, playerKey ? 'player' : (env.OPEN_CLOUD_API_KEY ? 'worker' : 'none'));
 	} catch (e) {
 		return jsonResponse({ error: `asset processing failed: ${e.message}` }, 500);
 	}
