@@ -11,7 +11,7 @@
 const TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const MAX_BODY_BYTES = 512 * 1024;
 const MAX_ARGS_CHARS = 200 * 1024;
-const POLL_WAIT_MS = 20000;
+const POLL_WAIT_MS = 25000;
 const CALL_WAIT_MS = 25000;
 const CONNECTED_TTL_MS = 60000;
 const MAX_PENDING = 20;
@@ -234,7 +234,7 @@ export class McpRelay {
 		});
 	}
 
-	poll({ results }) {
+	poll({ results, wait }) {
 		this.lastPoll = Date.now();
 		if (Array.isArray(results)) {
 			for (const r of results.slice(0, MAX_PENDING)) {
@@ -248,8 +248,11 @@ export class McpRelay {
 		if (this.waiter) this.release({ commands: [], replaced: true }); // newest poller wins; the older one must stop
 		if (this.queue.length > 0) return { commands: this.queue.splice(0, 10) };
 
+		const waitMs = Math.min(Math.max(Number(wait) || 0, 0), POLL_WAIT_MS);
+		if (waitMs === 0) return { commands: [] };
+
 		return new Promise((resolve) => {
-			const timer = setTimeout(() => this.release({ commands: [] }), POLL_WAIT_MS);
+			const timer = setTimeout(() => this.release({ commands: [] }), waitMs);
 			this.waiter = { resolve, timer };
 		});
 	}
